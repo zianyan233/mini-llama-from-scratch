@@ -79,6 +79,23 @@ printf '\n'
 printf '\n'
 ```
 
+The same synthetic runs in Windows PowerShell use a temporary directory and
+the Visual Studio Release executable:
+
+```powershell
+$work = Join-Path $env:TEMP ("mini-llama-toy-" + [guid]::NewGuid().ToString("N"))
+$exe = Join-Path $PWD "build-win\Release\mini_llama.exe"
+python tests\toy_fixture.py (Join-Path $work "tied")
+python tests\toy_fixture.py (Join-Path $work "untied") --untied
+
+& $exe --model (Join-Path $work "tied\toy-model.bin") `
+  --tokenizer (Join-Path $work "tied\toy-tokenizer.bin") `
+  --prompt A --no-bos --no-eos --max-tokens 3
+& $exe --model (Join-Path $work "untied\toy-model.bin") `
+  --tokenizer (Join-Path $work "untied\toy-tokenizer.bin") `
+  --prompt A --no-bos --no-eos --max-tokens 3
+```
+
 Expected generated text on stdout: `AAA` and `BBB` respectively. These toy fixtures have known output by construction and are **not useful language models**. Both expectations were exercised by the local Linux CLI regression test. Diagnostics/statistics are written to stderr. The CLI does not echo the supplied prompt as generated text.
 
 Run the actual CLI regression suite on the built executable:
