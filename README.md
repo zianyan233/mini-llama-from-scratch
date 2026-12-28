@@ -48,6 +48,15 @@ cmake --install build --config Release --prefix "$prefix"
 "$prefix/bin/mini_llama" --version
 ```
 
+On Windows PowerShell, install the Visual Studio Release build into a temporary
+prefix and run the installed CLI with:
+
+```powershell
+$prefix = Join-Path $env:TEMP "mini-llama-install"
+cmake --install build-win --config Release --prefix $prefix
+& (Join-Path $prefix "bin\mini_llama.exe") --version
+```
+
 ## Run a tiny synthetic model
 
 No trained model or personal dataset is needed. Generate two deterministic fixtures:
