@@ -23,6 +23,19 @@ cmake --build build --config Release --parallel 2
 ctest --test-dir build -C Release --output-on-failure --no-tests=error
 ```
 
+On Windows with the Visual Studio 2022 C++ tools, the equivalent PowerShell
+commands are:
+
+```powershell
+cmake -S . -B build-win -G "Visual Studio 17 2022" -A x64 -DBUILD_TESTING=ON
+cmake --build build-win --config Release --parallel 2
+ctest --test-dir build-win -C Release --output-on-failure --no-tests=error
+```
+
+The Windows generator places the executable under `build-win/Release`. See
+[building and embedding](docs/portability.md) for the installed CLI and CMake
+consumer checks.
+
 The commands above use a single-configuration generator, as commonly used on Linux and macOS. Local Linux x86-64 validation of this revision (GCC 14.2.0, CMake 3.31.10, Python 3.12.16) passed **7/7 Release CTest targets**, the installed CLI regression, an independent installed-library CMake consumer, and smoke runs of all four benchmark executables. Debug AddressSanitizer/UndefinedBehaviorSanitizer tests also passed 7/7 with leak detection disabled due to the sandbox's LeakSanitizer restriction; leak checking is not verified.
 
 The previous published revision `0c49b7f` passed [Linux x86-64 Debug/Release CI](https://github.com/zianyan233/mini-llama-from-scratch/actions/runs/52286277598). The expanded workflow is configured for Linux, macOS and Windows on x86-64 and ARM64; actual results on each platform are required before claiming support. See [building and embedding](docs/portability.md) for native compiler requirements, Windows multi-configuration generator instructions and the installed CMake consumer test.
