@@ -47,7 +47,7 @@ All values are finite IEEE-754 binary32, encoded little-endian. Matrices in the 
 
 The full legacy layout includes both RoPE arrays. For positive vocabulary sizes only, the engine also accepts the original mini-engine compact variant that ends after final RMSNorm. With a negative vocabulary size, both arrays and the separate classifier are required. Ordinary standard RoPE with base 10,000 is recomputed in the engine; the old table bytes are validated and skipped, not used as a custom positional encoding.
 
-The loader verifies exact file size, dimension arithmetic, finite values, and an estimated allocation budget. The default model budget is 1 GiB, including weights, KV caches, layer/cache records and a temporary transpose estimate. This is **not** a process-wide memory cap; reloading can retain the prior model until success, and inference working memory is separate. A failed load leaves the previous model unchanged.
+The loader verifies exact file size, dimension arithmetic, finite values, and an estimated allocation budget. The default model budget is 1 GiB, including weights, KV caches, layer/cache records and transpose scratch. Projection matrices are transposed as they are read, with at most 64 KiB of temporary float storage (less for smaller matrices); the loader does not keep a second full-size copy of a large projection. This is **not** a process-wide memory cap; reloading can retain the prior model until success, and inference working memory is separate. A failed load leaves the previous model unchanged.
 
 There is no magic/version tag in legacy v0 itself. This check does not prove that a structurally valid file is an authentic or correctly trained model.
 

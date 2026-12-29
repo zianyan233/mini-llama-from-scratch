@@ -1,5 +1,4 @@
 #include "loader.h"
-#include "ops.h"
 #include "binary_io.h"
 
 #include <algorithm>
@@ -9,6 +8,7 @@
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 namespace {
 
@@ -18,6 +18,7 @@ using mini_llama_detail::checked_add;
 using mini_llama_detail::checked_mul;
 using mini_llama_detail::host_size;
 constexpr U64 header_bytes = 7 * 4;
+constexpr std::size_t transpose_capacity = 64 * 1024 / sizeof(float);
 
 static_assert(std::numeric_limits<int>::max() >= std::numeric_limits<std::int32_t>::max());
 static_assert(std::is_nothrow_move_assignable_v<LLaMAModel>,
@@ -86,7 +87,7 @@ Layout verify_layout(BinaryReader& file, std::size_t max_model_bytes) {
 
     const U64 weights = checked_add(core_floats, layout.tied ? 0 : embedding);
     const U64 cache = checked_mul(checked_mul(checked_mul(2, layers), seq), kv);
-    const U64 temporary = std::max({square, kv_projection, ffn});
+    const U64 temporary = std::min<U64>(transpose_capacity, std::max({square, kv_projection, ffn}));
     const U64 records = checked_mul(layers, sizeof(TransformerBlockWeights) + sizeof(KVCache));
     const U64 floats = checked_add(checked_add(weights, cache), temporary);
     const U64 estimate = checked_add(checked_mul(floats, 4), records);
@@ -101,10 +102,24 @@ void read_tensor(BinaryReader& file, Tensor& tensor) {
 }
 
 void read_matrix(BinaryReader& file, std::size_t file_rows, std::size_t file_cols, Tensor& out) {
-    Tensor raw(file_rows, file_cols);
-    read_tensor(file, raw);
     out = Tensor(file_cols, file_rows);
-    transpose(raw, out);
+    std::vector<float> scratch(std::min(transpose_capacity, out.data.size()));
+    // File dimensions are positive. Read contiguous full rows when they fit;
+    // if even one row is wider than scratch, split that single row instead.
+    const auto block_cols = std::min(file_cols, scratch.size());
+    const auto block_rows = scratch.size() / block_cols;
+    for (std::size_t row = 0; row < file_rows; row += block_rows) {
+        const auto rows = std::min(block_rows, file_rows - row);
+        for (std::size_t col = 0; col < file_cols; col += block_cols) {
+            const auto cols = std::min(block_cols, file_cols - col);
+            file.floats(scratch.data(), rows * cols);
+            for (std::size_t c = 0; c < cols; ++c) {
+                float* dst = out.data.data() + (col + c) * file_rows + row;
+                for (std::size_t r = 0; r < rows; ++r)
+                    dst[r] = scratch[r * cols + c];
+            }
+        }
+    }
 }
 
 void discard_rope(BinaryReader& file, U64 count) {

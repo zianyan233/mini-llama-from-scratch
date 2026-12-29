@@ -150,6 +150,46 @@ void checkpoint_tests(const fs::path& dir) {
     auto inf=compact;patch_i32(inf,28,std::bit_cast<std::int32_t>(std::numeric_limits<float>::infinity()));
     invalid(inf,"infinite learned weight");
 }
+// The FFN projections exercise both multi-row slabs with a row remainder
+// and file rows wider than the 64 KiB transpose scratch limit.
+void bounded_transpose_tests(const fs::path& dir) {
+    constexpr std::size_t d=6, h=16389, kv=2, seq=2, vocab=5;
+    Bytes bytes;
+    for (int n : {6, 16389, 1, 3, 1, 5, 2}) i32(bytes,n);
+    arr(bytes,1,vocab*d); arr(bytes,2,d);
+    arr(bytes,3,d*d); arr(bytes,4,kv*d); arr(bytes,5,kv*d); arr(bytes,6,d*d);
+    arr(bytes,7,d);
+    arr(bytes,8,h*d); arr(bytes,9,d*h); arr(bytes,10,h*d); arr(bytes,11,d);
+    const auto path=dir/"wide-ffn.bin";
+    save(path,bytes);
+    // File is compact/tied: all floats after the seven int32s are learned weights.
+    const std::size_t base_bytes=bytes.size()-28 + 2*seq*kv*sizeof(float)
+                                 + sizeof(TransformerBlockWeights)+sizeof(KVCache);
+    const std::size_t budget=base_bytes+64*1024;
+    LLaMAModel model;
+    require(load_model(path.string(),model,budget),"load wide FFN with bounded transpose budget");
+    const auto& w=model.layers.at(0);
+    require(w.w_gate.rows==d && w.w_gate.cols==h && w.w_up.rows==d && w.w_up.cols==h
+            && w.w_down.rows==h && w.w_down.cols==d,"wide transposed matrix shapes");
+    for (std::size_t row=0; row<h; ++row) {
+        for (std::size_t col=0; col<d; ++col) {
+            require(w.w_gate(col,row)==pat(8,row*d+col),"gate slab orientation");
+            require(w.w_up(col,row)==pat(10,row*d+col),"up slab orientation");
+            require(w.w_down(row,col)==pat(9,col*h+row),"down split-row orientation");
+        }
+    }
+    for (std::size_t col=0; col<d; ++col)
+        require(model.final_norm_w(0,col)==pat(11,col),"stream position after wide projections");
+    require(!load_model(path.string(),model,budget-1),"one byte below estimated budget must reject");
+    // A nonfinite value in the last projection's partial block must still be
+    // checked, and a failed reload must retain the previously loaded model.
+    const auto up_snapshot=model.layers[0].w_up.data;
+    patch_i32(bytes,bytes.size()-(d+1)*sizeof(float),
+              std::bit_cast<std::int32_t>(std::numeric_limits<float>::infinity()));
+    save(path,bytes);
+    require(!load_model(path.string(),model,budget),"late nonfinite projection element accepted");
+    require(model.layers[0].w_up.data==up_snapshot,"failed wide-matrix reload changed weights");
+}
 struct Token {std::string text;float score;};
 std::vector<Token> toy_vocab(){
     std::vector<Token> ts={{"<unk>",0},{"<s>",0},{"</s>",0}};
@@ -229,7 +269,7 @@ void tokenizer_tests(const fs::path& dir) {
 }
 }
 int main(){
-    try{TempDir dir;checkpoint_tests(dir.path);tokenizer_tests(dir.path);
+    try{TempDir dir;checkpoint_tests(dir.path);bounded_transpose_tests(dir.path);tokenizer_tests(dir.path);
         std::cout<<"synthetic checkpoint/tokenizer regressions PASS\n";return 0;
     }catch(const std::exception& e){std::cerr<<"checkpoint regression FAIL: "<<e.what()<<"\n";return 1;}
 }
