@@ -15,16 +15,17 @@ cd mini-llama-from-scratch
 GIT_LFS_SKIP_SMUDGE=1 git sparse-checkout set include src tests docs cmake benchmarks
 ```
 
-From the project root:
+From the project root on Linux or macOS, select Release at configure time when
+using the single-configuration Unix Makefiles generator:
 
 ```sh
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
-cmake --build build --config Release --parallel 2
-ctest --test-dir build -C Release --output-on-failure --no-tests=error
+cmake -S . -B build -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+cmake --build build --parallel 2
+ctest --test-dir build --output-on-failure --no-tests=error
 ```
 
-On Windows with the Visual Studio 2022 C++ tools, the equivalent PowerShell
-commands are:
+On Windows x64 with the Visual Studio 2022 C++ tools and CMake 3.21+, select
+Release when building, testing and installing:
 
 ```powershell
 cmake -S . -B build-win -G "Visual Studio 17 2022" -A x64 -DBUILD_TESTING=ON
@@ -32,19 +33,18 @@ cmake --build build-win --config Release --parallel 2
 ctest --test-dir build-win -C Release --output-on-failure --no-tests=error
 ```
 
-The Windows generator places the executable under `build-win/Release`. See
-[building and embedding](docs/portability.md) for the installed CLI and CMake
-consumer checks.
+The Windows example produces `build-win/Release/mini_llama.exe`. On revision
+`c618977`, [all seven native CI jobs](https://github.com/zianyan233/mini-llama-from-scratch/actions/runs/52297640433)
+passed: Linux, macOS and Windows on x86-64 and ARM64 in Release, plus Linux
+x86-64 in Debug. Each job tested the installed CLI and built a separate CMake
+consumer against the installed library. See [building and embedding](docs/portability.md)
+for the exact runner and compiler matrix.
 
-The commands above use a single-configuration generator, as commonly used on Linux and macOS. Local Linux x86-64 validation of this revision (GCC 14.2.0, CMake 3.31.10, Python 3.12.16) passed **7/7 Release CTest targets**, the installed CLI regression, an independent installed-library CMake consumer, and smoke runs of all four benchmark executables. Debug AddressSanitizer/UndefinedBehaviorSanitizer tests also passed 7/7 with leak detection disabled due to the sandbox's LeakSanitizer restriction; leak checking is not verified.
-
-The previous published revision `0c49b7f` passed [Linux x86-64 Debug/Release CI](https://github.com/zianyan233/mini-llama-from-scratch/actions/runs/52286277598). The expanded workflow is configured for Linux, macOS and Windows on x86-64 and ARM64; actual results on each platform are required before claiming support. See [building and embedding](docs/portability.md) for native compiler requirements, Windows multi-configuration generator instructions and the installed CMake consumer test.
-
-To install the CLI and static library to a local prefix:
+To install from the Unix Makefiles build into a local prefix:
 
 ```sh
 prefix="$(mktemp -d)"
-cmake --install build --config Release --prefix "$prefix"
+cmake --install build --prefix "$prefix"
 "$prefix/bin/mini_llama" --version
 ```
 
@@ -96,7 +96,7 @@ python tests\toy_fixture.py (Join-Path $work "untied") --untied
   --prompt A --no-bos --no-eos --max-tokens 3
 ```
 
-Expected generated text on stdout: `AAA` and `BBB` respectively. These toy fixtures have known output by construction and are **not useful language models**. Both expectations were exercised by the local Linux CLI regression test. Diagnostics/statistics are written to stderr. The CLI does not echo the supplied prompt as generated text.
+Expected generated text on stdout: `AAA` and `BBB` respectively. These toy fixtures have known output by construction and are **not useful language models**. The CLI smoke test checks both expectations. Diagnostics/statistics are written to stderr. The CLI does not echo the supplied prompt as generated text.
 
 Run the actual CLI regression suite on the built executable:
 
