@@ -1,9 +1,11 @@
 // Original synthetic binary-format / tokenizer regressions. No downloaded model.
 #include "loader.h"
 #include "tokenizer.h"
+#include <algorithm>
 #include <bit>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -212,6 +214,117 @@ Bytes tokenizer_bin(const std::vector<Token>& entries,int maxLength=16){
 std::string join_decode(const Tokenizer& tok,const std::vector<int>& ids){
     std::string out;for(int id:ids)out+=tok.decode(id);return out;
 }
+// Deliberately simple reference for ASCII-only synthetic vocabularies: find
+// the highest-scoring valid adjacent pair by rescanning the whole list.
+// Scanning left to right and replacing only on a strictly higher score
+// makes the reference tie rule independent of the production heap.
+std::vector<int> scalar_ascii_bpe(const Tokenizer& tok, const std::string& text,
+                                  bool dummy_prefix) {
+    std::vector<int> ids;
+    if (text.empty()) return ids;
+    if (dummy_prefix) ids.push_back(tok.token_to_id.at(" "));
+    for (char c : text) ids.push_back(tok.token_to_id.at(std::string(1, c)));
+    while (ids.size() > 1) {
+        int best_id = -1;
+        float best_score = -std::numeric_limits<float>::infinity();
+        std::size_t best_pos = 0;
+        for (std::size_t i = 0; i + 1 < ids.size(); ++i) {
+            const auto merged = tok.vocab[ids[i]] + tok.vocab[ids[i + 1]];
+            const auto it = tok.token_to_id.find(merged);
+            if (it == tok.token_to_id.end() || it->second < 3) continue;
+            const float score = tok.vocab_scores[it->second];
+            if (best_id < 0 || score > best_score) {
+                best_id = it->second;
+                best_score = score;
+                best_pos = i;
+            }
+        }
+        if (best_id < 0) break;
+        ids[best_pos] = best_id;
+        ids.erase(ids.begin() + static_cast<std::ptrdiff_t>(best_pos + 1));
+    }
+    return ids;
+}
+
+void compact_bpe_test(const fs::path& dir) {
+    const auto path = dir / "bpe-compact-tokenizer.bin";
+    auto tokens = toy_vocab();
+    for (const auto& t : std::vector<Token>{
+            {"aa",2}, {"bb",2}, {"ac",2}, {"ca",2}, {"abc",7},
+            {"bca",7}, {"cab",7}, {" a",5}, {"abab",5}, {"abca",3}}) {
+        tokens.push_back(t);
+    }
+    save(path, tokenizer_bin(tokens));
+    Tokenizer tok;
+    require(tok.load(path.string(), static_cast<int>(tokens.size())),
+            "load scalar BPE oracle fixture");
+    const auto check_reference = [&](const std::string& text) {
+        for (bool prefix : {false, true}) {
+            require(tok.encode(text, prefix) == scalar_ascii_bpe(tok, text, prefix),
+                    "compact BPE must match scalar merge order and ties");
+        }
+    };
+    std::size_t reference_cases = 0;
+    for (std::size_t len = 0, count = 1; len <= 6; ++len, count *= 3) {
+        for (std::size_t code = 0; code < count; ++code) {
+            auto v = code;
+            std::string word(len, 'a');
+            for (char& c : word) {
+                c = static_cast<char>('a' + v % 3);
+                v /= 3;
+            }
+            check_reference(word);
+            reference_cases += 2;
+        }
+    }
+    std::uint32_t state = 0x295833dU;
+    for (std::size_t trial = 0; trial < 128; ++trial) {
+        std::string word(7 + trial % 57, 'a');
+        for (char& c : word) {
+            state = state * 1664525U + 1013904223U;
+            c = static_cast<char>('a' + (state >> 16) % 3);
+        }
+        check_reference(word);
+        reference_cases += 2;
+    }
+
+    // A doubling vocabulary generates many stale heap candidates. Separately,
+    // unmatched text exercises the highest possible live-node index, including
+    // the extra dummy prefix, without an expensive scalar oracle on huge text.
+    std::vector<Token> powers = {{"<unk>",0}, {"<s>",0}, {"</s>",0},
+                                 {"a",0}, {"b",0}, {" ",0}};
+    for (int k = 2; k <= 64; k *= 2)
+        powers.push_back({std::string(k, 'a'), static_cast<float>(k)});
+    save(path, tokenizer_bin(powers, 64));
+    Tokenizer stress;
+    require(stress.load(path.string(), static_cast<int>(powers.size())),
+            "load compact BPE stress fixture");
+    const auto merged = stress.encode(std::string(4096, 'a'));
+    require(merged == std::vector<int>(64, stress.token_to_id.at(std::string(64, 'a'))),
+            "stale merge candidates must preserve exact powers-of-two output");
+
+    constexpr std::size_t input_limit = 1024 * 1024;
+    const std::string long_text(input_limit, 'b');
+    const int b_id = stress.token_to_id.at("b");
+    const int space_id = stress.token_to_id.at(" ");
+    {
+        const auto ids = stress.encode(long_text);
+        require(ids.size() == input_limit &&
+                std::all_of(ids.begin(), ids.end(), [b_id](int id) { return id == b_id; }),
+                "maximum input length must preserve every unmatched node");
+    }
+    {
+        const auto ids = stress.encode(long_text, true);
+        require(ids.size() == input_limit + 1 && ids.front() == space_id &&
+                std::all_of(ids.begin() + 1, ids.end(), [b_id](int id) { return id == b_id; }),
+                "maximum input plus dummy prefix must preserve the final node");
+    }
+    bool threw = false;
+    try { (void)stress.encode(long_text + "b"); }
+    catch (const std::runtime_error&) { threw = true; }
+    require(threw, "over-limit input must still reject");
+    std::cout << reference_cases << " independent scalar BPE comparisons passed\n";
+}
 void tokenizer_tests(const fs::path& dir) {
     auto path=dir/"tiny-tokenizer.bin";
     auto tokens=toy_vocab();auto good=tokenizer_bin(tokens);
@@ -269,7 +382,7 @@ void tokenizer_tests(const fs::path& dir) {
 }
 }
 int main(){
-    try{TempDir dir;checkpoint_tests(dir.path);bounded_transpose_tests(dir.path);tokenizer_tests(dir.path);
+    try{TempDir dir;checkpoint_tests(dir.path);bounded_transpose_tests(dir.path);tokenizer_tests(dir.path);compact_bpe_test(dir.path);
         std::cout<<"synthetic checkpoint/tokenizer regressions PASS\n";return 0;
     }catch(const std::exception& e){std::cerr<<"checkpoint regression FAIL: "<<e.what()<<"\n";return 1;}
 }

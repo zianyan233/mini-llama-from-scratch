@@ -20,7 +20,16 @@ constexpr std::size_t max_vocabulary = 262144;
 constexpr std::size_t max_file_bytes = 64 * 1024 * 1024;
 constexpr std::size_t max_piece_bytes = 1024 * 1024;
 constexpr std::size_t max_text_bytes = 1024 * 1024;
-constexpr std::size_t no_index = std::numeric_limits<std::size_t>::max();
+// Encoding creates at most one node per input byte plus the optional dummy
+// prefix. Every successful merge removes one live node, so a node's
+// generation can increase at most node_count - 1 times.
+using NodeIndex = std::uint32_t;
+using NodeGeneration = std::uint32_t;
+constexpr NodeIndex no_index = std::numeric_limits<NodeIndex>::max();
+static_assert(max_text_bytes + 1 < no_index,
+              "tokenizer input bound must fit compact node indices");
+static_assert(max_text_bytes <= std::numeric_limits<NodeGeneration>::max(),
+              "tokenizer merge bound must fit compact node generations");
 static_assert(std::is_nothrow_move_assignable_v<Tokenizer>,
               "transactional tokenizer load requires nonthrowing move assignment");
 
@@ -64,15 +73,16 @@ std::size_t utf8_length(std::string_view text, std::size_t i) {
 
 struct Node {
     int id;
-    std::size_t prev, next;
-    std::size_t version = 0;
+    NodeIndex prev, next;
+    NodeGeneration version = 0;
     bool alive = true;
 };
 
 struct Merge {
     float score;
     int token;
-    std::size_t left, right, left_version, right_version;
+    NodeIndex left, right;
+    NodeGeneration left_version, right_version;
 };
 
 struct MergePriority {
@@ -203,14 +213,18 @@ std::vector<int> Tokenizer::encode(const std::string& text, bool add_dummy_prefi
     // Use stable indices and a heap of adjacent merge candidates instead of
     // rescanning the entire token list after every merge. Candidate versions
     // invalidate stale heap entries whenever either endpoint changes.
+    if (initial.size() >= no_index)
+        throw std::runtime_error("tokenizer node count exceeds internal index range");
+    const auto node_count = static_cast<NodeIndex>(initial.size());
     std::vector<Node> nodes;
-    nodes.reserve(initial.size());
-    for (std::size_t i = 0; i < initial.size(); ++i) {
-        nodes.push_back(Node{initial[i], i == 0 ? no_index : i - 1,
-                             i + 1 == initial.size() ? no_index : i + 1});
+    nodes.reserve(node_count);
+    for (NodeIndex i = 0; i < node_count; ++i) {
+        const NodeIndex prev = i == 0 ? no_index : static_cast<NodeIndex>(i - 1);
+        const NodeIndex next = i + 1 == node_count ? no_index : static_cast<NodeIndex>(i + 1);
+        nodes.push_back(Node{initial[i], prev, next});
     }
     std::priority_queue<Merge, std::vector<Merge>, MergePriority> pending;
-    const auto add_pair = [&](std::size_t left) {
+    const auto add_pair = [&](NodeIndex left) {
         if (left == no_index || !nodes[left].alive) return;
         const auto right = nodes[left].next;
         if (right == no_index) return;
@@ -228,7 +242,7 @@ std::vector<int> Tokenizer::encode(const std::string& text, bool add_dummy_prefi
             throw std::runtime_error("nonfinite tokenizer merge score");
         pending.push(Merge{score, id, left, right, nodes[left].version, nodes[right].version});
     };
-    for (std::size_t i = 0; i + 1 < nodes.size(); ++i) add_pair(i);
+    for (NodeIndex i = 0; i + 1 < node_count; ++i) add_pair(i);
 
     while (!pending.empty()) {
         const auto best = pending.top();
@@ -249,7 +263,7 @@ std::vector<int> Tokenizer::encode(const std::string& text, bool add_dummy_prefi
 
     std::vector<int> result;
     result.reserve(initial.size());
-    for (std::size_t i = 0; i != no_index; i = nodes[i].next)
+    for (NodeIndex i = 0; i != no_index; i = nodes[i].next)
         result.push_back(nodes[i].id);
     return result;
 }
