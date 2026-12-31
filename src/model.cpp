@@ -1,6 +1,7 @@
 #include "model.h"
 #include "ops.h"
 #include "ops_detail.h"
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -66,6 +67,48 @@ void validate_block(size_t rows, size_t dim, size_t pos,
     }
 }
 
+// All projected Q/K heads use the same adjacent-pair RoPE angles, based on
+// head width rather than total projection width. Shapes and position range
+// have already been validated by transformer_block.
+void rotate_projected_qk(Tensor& q, Tensor& k, size_t head_dim, size_t pos) {
+    const double width = static_cast<double>(head_dim);
+    const auto frequency = [width](size_t column) {
+        return std::pow(10000.0, -static_cast<double>(column) / width);
+    };
+    const auto rotate_pair = [head_dim](float* row, size_t cols, size_t column,
+                                       double sine, double cosine) {
+        for (size_t offset = 0; offset < cols; offset += head_dim) {
+            const size_t j = offset + column;
+            const double v0 = row[j];
+            const double v1 = row[j + 1];
+            row[j] = static_cast<float>(v0 * cosine - v1 * sine);
+            row[j + 1] = static_cast<float>(v0 * sine + v1 * cosine);
+        }
+    };
+    // No frequency table allocation for the single-token decode path. For
+    // chunks, reuse one head-width table rather than one table per head.
+    std::vector<double> frequencies;
+    if (q.rows > 1) {
+        frequencies.resize(head_dim / 2);
+        for (size_t j = 0; j < head_dim; j += 2) {
+            frequencies[j / 2] = frequency(j);
+        }
+    }
+    for (size_t i = 0; i < q.rows; ++i) {
+        const double position = static_cast<double>(pos + i);
+        float* q_row = q.data.data() + i * q.cols;
+        float* k_row = k.data.data() + i * k.cols;
+        for (size_t j = 0; j < head_dim; j += 2) {
+            const double freq = frequencies.empty() ? frequency(j) : frequencies[j / 2];
+            const double angle = position * freq;
+            const double sine = std::sin(angle);
+            const double cosine = std::cos(angle);
+            rotate_pair(q_row, q.cols, j, sine, cosine);
+            rotate_pair(k_row, k.cols, j, sine, cosine);
+        }
+    }
+}
+
 bool classifier_is_tied(const LLaMAModel& model) {
     const auto& c = model.classifier;
     return c.rows == 0 && c.cols == 0 && c.data.empty();
@@ -98,33 +141,28 @@ void transformer_block(Tensor& x, size_t pos, const TransformerBlockWeights& w,
     matmul(x_norm, w.w_k, k);
     matmul(x_norm, w.w_v, v);
 
-    // 2. Cache and attention. Rotate each new key once, then attend directly
-    // to its strided cache slice for each query in the group. No K/V replication
-    // or history copies; reuse the score and value accumulators across heads.
+    // 2. Rotate all new Q/K heads in place, sharing their RoPE angles.
+    // The rotated K and unmodified V rows already match the cache layout.
+    // No K-head buffer, K/V replication or history copies are needed.
+    rotate_projected_qk(q, k, head_dim, pos);
     Tensor attn_v(x.rows, x.cols);
-    Tensor q_h(x.rows, head_dim), k_h(x.rows, head_dim);
+    Tensor q_h(x.rows, head_dim);
     Tensor out_h(x.rows, head_dim);
     std::vector<double> scores, weighted;
     if (pos == 0) {
         cache.reset(); // any overwritten old prefix is no longer valid
     }
+    for (size_t i = 0; i < x.rows; ++i) {
+        const size_t src = i * layout.kv_dim;
+        const size_t dst = (pos + i) * layout.kv_dim;
+        std::copy_n(k.data.data() + src, layout.kv_dim, cache.key_cache.data.data() + dst);
+        std::copy_n(v.data.data() + src, layout.kv_dim, cache.value_cache.data.data() + dst);
+    }
 
+    // Attend directly to the strided cache slice for each query in the group;
+    // reuse the score and value accumulators across heads.
     for (size_t kv_h = 0; kv_h < n_kv_heads; ++kv_h) {
         const size_t kv_offset = kv_h * head_dim;
-        for (size_t i = 0; i < x.rows; ++i) {
-            for (size_t j = 0; j < head_dim; ++j) {
-                k_h(i, j) = k(i, kv_offset + j);
-            }
-        }
-        rope(k_h, pos);
-
-        for (size_t i = 0; i < x.rows; ++i) {
-            for (size_t j = 0; j < head_dim; ++j) {
-                cache.key_cache(pos + i, kv_offset + j) = k_h(i, j);
-                cache.value_cache(pos + i, kv_offset + j) = v(i, kv_offset + j);
-            }
-        }
-
         const size_t first_q_head = kv_h * layout.queries_per_kv;
         for (size_t group_idx = 0; group_idx < layout.queries_per_kv; ++group_idx) {
             const size_t q_offset = (first_q_head + group_idx) * head_dim;
@@ -133,7 +171,6 @@ void transformer_block(Tensor& x, size_t pos, const TransformerBlockWeights& w,
                     q_h(i, j) = q(i, q_offset + j);
                 }
             }
-            rope(q_h, pos);
             // Query row i has absolute position pos+i, so keys > pos+i are
             // future tokens even when this is a resumed multi-token chunk.
             mini_llama_detail::attention_cached_head(

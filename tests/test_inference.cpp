@@ -34,21 +34,25 @@ Tensor filled(std::size_t r, std::size_t c, int seed, float scale = 0.17f) {
     }
     return t;
 }
-TransformerBlockWeights weights(std::size_t kv_heads) {
+TransformerBlockWeights weights(std::size_t kv_heads, std::size_t dim = D,
+                                std::size_t heads = NH) {
     TransformerBlockWeights w;
-    w.attn_norm_w = Tensor(1, D);
-    w.ffn_norm_w = Tensor(1, D);
-    for (std::size_t j = 0; j < D; ++j) {
-        w.attn_norm_w(0, j) = 0.8f + static_cast<float>(j) * 0.07f;
-        w.ffn_norm_w(0, j) = 1.1f - static_cast<float>(j) * 0.03f;
+    const std::size_t kv_dim = kv_heads * (dim / heads);
+    // Keep synthetic wide-head sums within the same numerical scale.
+    const float width_scale = std::min(1.0f, static_cast<float>(D) / static_cast<float>(dim));
+    w.attn_norm_w = Tensor(1, dim);
+    w.ffn_norm_w = Tensor(1, dim);
+    for (std::size_t j = 0; j < dim; ++j) {
+        w.attn_norm_w(0, j) = 0.8f + static_cast<float>(j % D) * 0.07f;
+        w.ffn_norm_w(0, j) = 1.1f - static_cast<float>(j % D) * 0.03f;
     }
-    w.w_q = filled(D, D, 3, 0.40f);
-    w.w_k = filled(D, kv_heads * HD, 4, 0.35f);
-    w.w_v = filled(D, kv_heads * HD, 7, 0.45f);
-    w.w_o = filled(D, D, 11, 0.31f);
-    w.w_gate = filled(D, H, 13, 0.25f);
-    w.w_up = filled(D, H, 17, 0.21f);
-    w.w_down = filled(H, D, 19, 0.24f);
+    w.w_q = filled(dim, dim, 3, 0.40f * width_scale);
+    w.w_k = filled(dim, kv_dim, 4, 0.35f * width_scale);
+    w.w_v = filled(dim, kv_dim, 7, 0.45f * width_scale);
+    w.w_o = filled(dim, dim, 11, 0.31f * width_scale);
+    w.w_gate = filled(dim, H, 13, 0.25f * width_scale);
+    w.w_up = filled(dim, H, 17, 0.21f * width_scale);
+    w.w_down = filled(H, dim, 19, 0.24f);
     return w;
 }
 Vec row(const Tensor& t, std::size_t i) {
@@ -72,52 +76,55 @@ Vec project(const Vec& x,const Tensor& w) {
     return y;
 }
 void rotate(Vec& v,std::size_t heads,std::size_t pos) {
-    require(v.size()==heads*HD,"reference head shape");
-    for (std::size_t h=0;h<heads;++h) for(std::size_t j=0;j<HD;j+=2) {
-        double angle=static_cast<double>(pos)/std::pow(10000.0,static_cast<double>(j)/HD);
+    require(heads>0 && v.size()%heads==0 && (v.size()/heads)%2==0,"reference head shape");
+    const std::size_t hd=v.size()/heads;
+    for (std::size_t h=0;h<heads;++h) for(std::size_t j=0;j<hd;j+=2) {
+        double angle=static_cast<double>(pos)/std::pow(10000.0,static_cast<double>(j)/hd);
         double c=std::cos(angle), s=std::sin(angle);
-        std::size_t k=h*HD+j;
+        std::size_t k=h*hd+j;
         double a=v[k], b=v[k+1];
         v[k]=a*c-b*s; v[k+1]=a*s+b*c;
     }
 }
 struct Ref { std::vector<Vec> out, k, v; };
-Ref reference(const Tensor& inputs,const TransformerBlockWeights& w,std::size_t kv_heads) {
+Ref reference(const Tensor& inputs,const TransformerBlockWeights& w,std::size_t kv_heads,
+              std::size_t heads=NH) {
     // Recompute full causal attention from original inputs, deliberately not using
     // production matmul, softmax, attention, RoPE, cache, RMSNorm, or FFN.
     Ref r;
+    const std::size_t dim=inputs.cols, hd=dim/heads;
     std::vector<Vec> q;
     for (std::size_t p=0;p<inputs.rows;++p) {
         auto n=norm(row(inputs,p),w.attn_norm_w);
         q.push_back(project(n,w.w_q));
         r.k.push_back(project(n,w.w_k)); r.v.push_back(project(n,w.w_v));
-        rotate(q.back(),NH,p); rotate(r.k.back(),kv_heads,p);
+        rotate(q.back(),heads,p); rotate(r.k.back(),kv_heads,p);
     }
     for (std::size_t p=0;p<inputs.rows;++p) {
-        Vec a(D);
-        for (std::size_t h=0;h<NH;++h) {
-            const std::size_t group=h/(NH/kv_heads);
+        Vec a(dim);
+        for (std::size_t h=0;h<heads;++h) {
+            const std::size_t group=h/(heads/kv_heads);
             Vec scores(p+1); double maxs=-std::numeric_limits<double>::infinity();
             for (std::size_t t=0;t<=p;++t) {
-                for (std::size_t j=0;j<HD;++j)
-                    scores[t]+=q[p][h*HD+j]*r.k[t][group*HD+j];
-                scores[t]/=std::sqrt(static_cast<double>(HD));
+                for (std::size_t j=0;j<hd;++j)
+                    scores[t]+=q[p][h*hd+j]*r.k[t][group*hd+j];
+                scores[t]/=std::sqrt(static_cast<double>(hd));
                 maxs=std::max(maxs,scores[t]);
             }
             double z=0;
             for(double& s:scores){s=std::exp(s-maxs);z+=s;}
             for (std::size_t t=0;t<=p;++t)
-                for(std::size_t j=0;j<HD;++j)
-                    a[h*HD+j]+=(scores[t]/z)*r.v[t][group*HD+j];
+                for(std::size_t j=0;j<hd;++j)
+                    a[h*hd+j]+=(scores[t]/z)*r.v[t][group*hd+j];
         }
         Vec x=row(inputs,p), delta=project(a,w.w_o);
-        for (std::size_t j=0;j<D;++j)x[j]+=delta[j];
+        for (std::size_t j=0;j<dim;++j)x[j]+=delta[j];
         auto n=norm(x,w.ffn_norm_w);
         auto gate=project(n,w.w_gate), up=project(n,w.w_up);
         for (std::size_t j=0;j<H;++j)
             gate[j]=(gate[j]/(1+std::exp(-gate[j])))*up[j];
         delta=project(gate,w.w_down);
-        for (std::size_t j=0;j<D;++j)x[j]+=delta[j];
+        for (std::size_t j=0;j<dim;++j)x[j]+=delta[j];
         r.out.push_back(std::move(x));
     }
     return r;
@@ -227,6 +234,72 @@ void verify_poisoned_cache_suffix(std::size_t kv_heads) {
             poison(pos);
         }
         require(cache.valid_tokens == S, "poisoned-cache run must reach exact capacity");
+    }
+}
+
+void verify_rotary_head_shapes() {
+    // Non-power-of-two and larger head widths make accidentally using total
+    // Q or KV projection width in the RoPE exponent observable. Cover all
+    // single/grouped/multiple-query layouts with independent double reference.
+    constexpr std::size_t count=7, capacity=9, heads=6;
+    for (std::size_t hd : {std::size_t{2},std::size_t{6},std::size_t{48}}) {
+        const std::size_t dim=heads*hd;
+        for (std::size_t kv_heads : {std::size_t{1},std::size_t{2},std::size_t{3},heads}) {
+            const std::size_t kv_dim=kv_heads*hd;
+            auto w=weights(kv_heads,dim,heads);
+            KVCache cache(capacity,kv_dim);
+            std::fill(cache.key_cache.data.begin(),cache.key_cache.data.end(),
+                      std::numeric_limits<float>::quiet_NaN());
+            std::fill(cache.value_cache.data.begin(),cache.value_cache.data.end(),
+                      std::numeric_limits<float>::infinity());
+            const std::vector<std::vector<std::size_t>> partitions{
+                {count},{1,1,1,1,1,1,1},{2,1,4},{3,4}};
+            for (std::size_t sequence=0;sequence<partitions.size();++sequence) {
+                auto inp=filled(count,dim,31+static_cast<int>(sequence),0.34f);
+                auto ref=reference(inp,w,kv_heads,heads);
+                std::size_t pos=0;
+                // Reuse and restart the same cache with a different input.
+                // Rows outside each new valid prefix must remain untouched.
+                for (std::size_t n:partitions[sequence]) {
+                    auto x=slice(inp,pos,n);
+                    transformer_block(x,pos,w,cache,heads,kv_heads);
+                    for (std::size_t i=0;i<n;++i)
+                        for (std::size_t j=0;j<dim;++j)
+                            near(x(i,j),ref.out[pos+i][j],"shared RoPE causal output");
+                    pos+=n;
+                    require(cache.valid_tokens==pos,"shared RoPE valid prefix length");
+                    for (std::size_t t=0;t<pos;++t)
+                        for (std::size_t j=0;j<kv_dim;++j) {
+                            near(cache.key_cache(t,j),ref.k[t][j],"shared RoPE cached key");
+                            near(cache.value_cache(t,j),ref.v[t][j],"shared RoPE cached value");
+                        }
+                    for (std::size_t t=count;t<capacity;++t)
+                        for (std::size_t j=0;j<kv_dim;++j)
+                            require(std::isnan(cache.key_cache(t,j)) &&
+                                    std::isinf(cache.value_cache(t,j)),"shared RoPE future cache row overwritten");
+                }
+            }
+            // Failure in a projected query must not expose uncommitted cache
+            // writes, change the existing prefix, or modify the caller's input.
+            auto x=filled(1,dim,48,0.23f), old_input=x;
+            const auto old_keys=cache.key_cache.data, old_values=cache.value_cache.data;
+            w.w_q(0,0)=std::numeric_limits<float>::quiet_NaN();
+            bool caught=false;
+            try { transformer_block(x,count,w,cache,heads,kv_heads); }
+            catch (const std::domain_error&) { caught=true; }
+            require(caught && cache.valid_tokens==count && x.data==old_input.data,
+                    "shared RoPE must preserve transaction on bad query");
+            for (std::size_t j=0;j<count*kv_dim;++j)
+                require(cache.key_cache.data[j]==old_keys[j] && cache.value_cache.data[j]==old_values[j],
+                        "shared RoPE must preserve old cache prefix");
+            require(std::isnan(cache.key_cache(capacity-1,0)) &&
+                    std::isinf(cache.value_cache(capacity-1,0)),"shared RoPE must preserve future row on failure");
+            caught=false;
+            try { transformer_block(x,0,w,cache,heads,kv_heads); }
+            catch (const std::domain_error&) { caught=true; }
+            require(caught && cache.valid_tokens==0 && x.data==old_input.data,
+                    "failed RoPE new sequence must invalidate old prefix");
+        }
     }
 }
 
@@ -445,6 +518,7 @@ int main() {
             verify_logits(kv_heads,true);
         }
         verify_attention_offset();
+        verify_rotary_head_shapes();
         verify_strided_attention_head();
         for (std::size_t kv_heads : {NH, std::size_t{2}, std::size_t{1}})
             verify_poisoned_cache_suffix(kv_heads);
