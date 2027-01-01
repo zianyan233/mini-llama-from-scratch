@@ -146,8 +146,6 @@ void transformer_block(Tensor& x, size_t pos, const TransformerBlockWeights& w,
     // No K-head buffer, K/V replication or history copies are needed.
     rotate_projected_qk(q, k, head_dim, pos);
     Tensor attn_v(x.rows, x.cols);
-    Tensor q_h(x.rows, head_dim);
-    Tensor out_h(x.rows, head_dim);
     std::vector<double> scores, weighted;
     if (pos == 0) {
         cache.reset(); // any overwritten old prefix is no longer valid
@@ -159,28 +157,19 @@ void transformer_block(Tensor& x, size_t pos, const TransformerBlockWeights& w,
         std::copy_n(v.data.data() + src, layout.kv_dim, cache.value_cache.data.data() + dst);
     }
 
-    // Attend directly to the strided cache slice for each query in the group;
-    // reuse the score and value accumulators across heads.
+    // Attend directly to strided projected Q and cached K/V slices, writing
+    // each head's result into its final row-major location. Reuse scratch;
+    // there are no per-head query gathers or output scatters.
     for (size_t kv_h = 0; kv_h < n_kv_heads; ++kv_h) {
         const size_t kv_offset = kv_h * head_dim;
         const size_t first_q_head = kv_h * layout.queries_per_kv;
         for (size_t group_idx = 0; group_idx < layout.queries_per_kv; ++group_idx) {
             const size_t q_offset = (first_q_head + group_idx) * head_dim;
-            for (size_t i = 0; i < x.rows; ++i) {
-                for (size_t j = 0; j < head_dim; ++j) {
-                    q_h(i, j) = q(i, q_offset + j);
-                }
-            }
             // Query row i has absolute position pos+i, so keys > pos+i are
             // future tokens even when this is a resumed multi-token chunk.
-            mini_llama_detail::attention_cached_head(
-                q_h, cache.key_cache, cache.value_cache, out_h, kv_offset,
-                total_len, pos, scores, weighted);
-            for (size_t i = 0; i < x.rows; ++i) {
-                for (size_t j = 0; j < head_dim; ++j) {
-                    attn_v(i, q_offset + j) = out_h(i, j);
-                }
-            }
+            mini_llama_detail::attention_cached_head_slice(
+                q, cache.key_cache, cache.value_cache, attn_v, q_offset,
+                kv_offset, q_offset, head_dim, total_len, pos, scores, weighted);
         }
     }
 

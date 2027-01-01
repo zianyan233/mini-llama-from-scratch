@@ -366,6 +366,120 @@ void verify_strided_attention_head() {
                                                         scores, weighted);}, "strided output alias");
 }
 
+void verify_strided_query_output_slices() {
+    constexpr std::size_t q_stride = 17, kv_stride = 13, out_stride = 19, capacity = 8;
+    constexpr float untouched = 12345.25f;
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    Tensor k(capacity, kv_stride), v(capacity, kv_stride);
+    std::vector<double> scores(21, nan), weighted(12, nan);
+
+    auto check = [&](std::size_t q_column, std::size_t kv_offset, std::size_t out_column,
+                     std::size_t width, std::size_t pos, std::size_t count, std::size_t total_len) {
+        Tensor q(count, q_stride), out(count, out_stride);
+        std::fill(q.data.begin(), q.data.end(), nan);
+        std::fill(k.data.begin(), k.data.end(), nan);
+        std::fill(v.data.begin(), v.data.end(), inf);
+        std::fill(out.data.begin(), out.data.end(), untouched);
+        for (std::size_t i = 0; i < count; ++i)
+            for (std::size_t j = 0; j < width; ++j)
+                q(i, q_column + j) = static_cast<float>(static_cast<int>((i * 9 + j * 7) % 13) - 6) / 5.f;
+        for (std::size_t t = 0; t < pos + count; ++t)
+            for (std::size_t j = 0; j < width; ++j) {
+                k(t, kv_offset + j) = static_cast<float>(static_cast<int>((t * 5 + j * 3) % 11) - 5) / 7.f;
+                v(t, kv_offset + j) = static_cast<float>(static_cast<int>((t * 11 + j * 2) % 17) - 8) / 9.f;
+            }
+        mini_llama_detail::attention_cached_head_slice(
+            q, k, v, out, q_column, kv_offset, out_column, width,
+            total_len, pos, scores, weighted);
+
+        // Independent scalar reference; only the selected Q/K/V slice and
+        // absolute causal prefix enter the calculation.
+        for (std::size_t i = 0; i < count; ++i) {
+            Vec reference(pos + i + 1);
+            for (std::size_t t = 0; t < reference.size(); ++t) {
+                for (std::size_t j = 0; j < width; ++j)
+                    reference[t] += static_cast<double>(q(i, q_column + j)) * k(t, kv_offset + j);
+                reference[t] /= std::sqrt(static_cast<double>(width));
+            }
+            const double maximum = *std::max_element(reference.begin(), reference.end());
+            double denom = 0.0;
+            for (double& value : reference) { value = std::exp(value - maximum); denom += value; }
+            for (std::size_t col = 0; col < out_stride; ++col) {
+                if (col < out_column || col - out_column >= width) {
+                    require(out(i, col) == untouched, "unrelated output slice modified");
+                    continue;
+                }
+                double want = 0.0;
+                for (std::size_t t = 0; t < reference.size(); ++t)
+                    want += (reference[t] / denom) * v(t, kv_offset + col - out_column);
+                near(out(i, col), want, "strided Q/K/V and output nonzero offsets");
+            }
+        }
+    };
+    // Different offsets/widths, exact last-column boundaries, longer then
+    // shorter scratch windows, and still-masked trailing keys.
+    check(3, 5, 7, 4, 2, 3, 7);
+    check(q_stride - 2, kv_stride - 2, out_stride - 2, 2, 0, 1, 4);
+    check(0, 2, 1, 6, 3, 4, capacity);
+
+    Tensor q(1, q_stride), out(1, out_stride);
+    std::fill(out.data.begin(), out.data.end(), untouched);
+    const auto max = std::numeric_limits<std::size_t>::max();
+    auto call = [&](std::size_t qc, std::size_t ko, std::size_t oc, std::size_t w,
+                    std::size_t total, std::size_t pos) {
+        mini_llama_detail::attention_cached_head_slice(
+            q, k, v, out, qc, ko, oc, w, total, pos, scores, weighted);
+    };
+    rejects([&]{call(q_stride-2, 0, 0, 3, 1, 0);}, "strided query range");
+    rejects([&]{call(0, kv_stride-2, 0, 3, 1, 0);}, "strided KV range");
+    rejects([&]{call(0, 0, out_stride-2, 3, 1, 0);}, "strided output range");
+    rejects([&]{call(max, 0, 0, 1, 1, 0);}, "strided query offset overflow");
+    rejects([&]{call(0, max, 0, 1, 1, 0);}, "strided KV offset overflow");
+    rejects([&]{call(0, 0, max, 1, 1, 0);}, "strided output offset overflow");
+    rejects([&]{call(1, 1, 1, max, 1, 0);}, "strided width overflow");
+    rejects([&]{call(0, 0, 0, 0, 1, 0);}, "strided zero width");
+    rejects([&]{call(0, 0, 0, 2, capacity+1, 0);}, "strided total range");
+    rejects([&]{call(0, 0, 0, 2, capacity, max);}, "strided position overflow");
+    require(std::all_of(out.data.begin(), out.data.end(), [](float x){return x == untouched;}),
+            "strided invalid ranges modified output");
+    q.data.pop_back();
+    rejects([&]{call(0, 0, 0, 2, 1, 0);}, "strided malformed query storage");
+    q.data.push_back(0.0f);
+    out.data.pop_back();
+    rejects([&]{call(0, 0, 0, 2, 1, 0);}, "strided malformed output storage");
+    out.data.push_back(untouched);
+
+    using mini_llama_detail::attention_cached_head_slice;
+    rejects([&]{attention_cached_head_slice(q,k,v,out,0,0,0,2,1,0,scores,scores);},
+            "strided scratch alias");
+    rejects([&]{attention_cached_head_slice(q,k,v,q,0,0,1,2,1,0,scores,weighted);},
+            "strided query/output alias");
+    Tensor full(capacity, q_stride);
+    rejects([&]{attention_cached_head_slice(full,k,v,k,0,0,0,2,capacity,0,scores,weighted);},
+            "strided key/output alias");
+    rejects([&]{attention_cached_head_slice(full,k,v,v,0,0,0,2,capacity,0,scores,weighted);},
+            "strided value/output alias");
+
+    // Poison the selected slice, not just adjacent columns. All visible
+    // values must be finite, including a two-key case with an underflowed
+    // zero attention weight for the first key.
+    auto rejects_domain = [&](std::size_t total, std::size_t pos, const char* message) {
+        bool caught = false;
+        try { call(0,0,0,1,total,pos); }
+        catch (const std::domain_error&) { caught = true; }
+        require(caught, message);
+    };
+    k(0,0) = 1.f; v(0,0) = 1.f; q(0,0) = nan;
+    rejects_domain(1,0,"strided nonfinite selected query");
+    q(0,0) = 1.f; k(0,0) = nan;
+    rejects_domain(1,0,"strided nonfinite selected key");
+    q(0,0) = 1000.f; k(0,0) = -1000.f; k(1,0) = 1000.f;
+    v(0,0) = inf; v(1,0) = 1.f;
+    require(std::exp(-2000000.0) == 0.0, "zero-probability fixture underflow");
+    rejects_domain(2,1,"strided zero-probability nonfinite visible value");
+}
+
 void verify_attention_offset() {
     Tensor q(2,2),k(5,2),v(5,1,{1.f,2.f,3.f,4.f,1e20f}),out(2,1);
     attention(q,k,v,out,2);
@@ -520,6 +634,7 @@ int main() {
         verify_attention_offset();
         verify_rotary_head_shapes();
         verify_strided_attention_head();
+        verify_strided_query_output_slices();
         for (std::size_t kv_heads : {NH, std::size_t{2}, std::size_t{1}})
             verify_poisoned_cache_suffix(kv_heads);
         verify_logit_transaction();

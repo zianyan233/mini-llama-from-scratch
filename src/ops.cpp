@@ -165,11 +165,12 @@ namespace {
 // column slice per row, without materializing a copy of a cached head history.
 // Both the regular and cached paths use the same increasing-order reductions.
 void attention_compute(const Tensor& q, const Tensor& k, const Tensor& v,
-                       Tensor& output, std::size_t key_column,
-                       std::size_t value_column, std::size_t query_offset,
+                       Tensor& output, std::size_t query_column,
+                       std::size_t query_width, std::size_t key_column,
+                       std::size_t value_column, std::size_t output_column,
+                       std::size_t value_width, std::size_t query_offset,
                        std::vector<double>& scores, std::vector<double>& weighted) {
     const std::size_t max_visible = query_offset + q.rows;
-    const std::size_t value_width = output.cols;
 
     // Only the prefix used by at least one query matters. A cached head must
     // neither test nor read other heads or unused future cache rows.
@@ -191,17 +192,17 @@ void attention_compute(const Tensor& q, const Tensor& k, const Tensor& v,
     }
     scores.resize(max_visible);
     weighted.resize(value_width);
-    const double scale = 1.0 / std::sqrt(static_cast<double>(q.cols));
+    const double scale = 1.0 / std::sqrt(static_cast<double>(query_width));
 
     for (std::size_t i = 0; i < q.rows; ++i) {
         const std::size_t visible = query_offset + i + 1;
-        const float* q_row = q.data.data() + i * q.cols;
+        const float* q_row = q.data.data() + i * q.cols + query_column;
         double maximum = -std::numeric_limits<double>::infinity();
 
         for (std::size_t j = 0; j < visible; ++j) {
             const float* k_row = k.data.data() + j * k.cols + key_column;
             double dot = 0.0;
-            for (std::size_t h = 0; h < q.cols; ++h) {
+            for (std::size_t h = 0; h < query_width; ++h) {
                 dot += static_cast<double>(q_row[h]) * k_row[h];
             }
             const double score = dot * scale;
@@ -227,7 +228,7 @@ void attention_compute(const Tensor& q, const Tensor& k, const Tensor& v,
             }
         }
         const double inv_sum = 1.0 / sum;
-        float* out_row = output.data.data() + i * output.cols;
+        float* out_row = output.data.data() + i * output.cols + output_column;
         for (std::size_t col = 0; col < value_width; ++col) {
             out_row[col] = static_cast<float>(weighted[col] * inv_sum);
         }
@@ -274,12 +275,24 @@ void attention(const Tensor& q, const Tensor& k, const Tensor& v,
     }
 
     std::vector<double> scores, weighted;
-    attention_compute(q, k, v, output, 0, 0, query_offset, scores, weighted);
+    attention_compute(q, k, v, output, 0, q.cols, 0, 0, 0, output.cols,
+                      query_offset, scores, weighted);
 }
 
 void mini_llama_detail::attention_cached_head(
     const Tensor& q, const Tensor& key_cache, const Tensor& value_cache,
     Tensor& output, std::size_t kv_offset, std::size_t total_len,
+    std::size_t query_offset, std::vector<double>& scores,
+    std::vector<double>& weighted) {
+    require(output.cols == q.cols, "cached attention: incompatible input/output shapes");
+    attention_cached_head_slice(q, key_cache, value_cache, output, 0, kv_offset,
+                                0, q.cols, total_len, query_offset, scores, weighted);
+}
+
+void mini_llama_detail::attention_cached_head_slice(
+    const Tensor& q, const Tensor& key_cache, const Tensor& value_cache,
+    Tensor& output, std::size_t q_column, std::size_t kv_offset,
+    std::size_t output_column, std::size_t head_width, std::size_t total_len,
     std::size_t query_offset, std::vector<double>& scores,
     std::vector<double>& weighted) {
     q.validate();
@@ -288,9 +301,12 @@ void mini_llama_detail::attention_cached_head(
     output.validate();
     require(key_cache.rows == value_cache.rows &&
                 key_cache.cols == value_cache.cols &&
-                output.rows == q.rows && output.cols == q.cols,
+                output.rows == q.rows,
             "cached attention: incompatible input/output shapes");
-    require(kv_offset <= key_cache.cols && q.cols <= key_cache.cols - kv_offset,
+    require(q_column <= q.cols && head_width <= q.cols - q_column &&
+                output_column <= output.cols && head_width <= output.cols - output_column,
+            "cached attention: head slice exceeds query/output width");
+    require(kv_offset <= key_cache.cols && head_width <= key_cache.cols - kv_offset,
             "cached attention: head slice exceeds cache width");
     require(total_len <= key_cache.rows && query_offset <= total_len &&
                 q.rows <= total_len - query_offset,
@@ -301,8 +317,9 @@ void mini_llama_detail::attention_cached_head(
     if (q.rows == 0) {
         return;
     }
-    require(q.cols != 0, "cached attention: nonempty queries require positive head width");
-    attention_compute(q, key_cache, value_cache, output, kv_offset, kv_offset,
+    require(head_width != 0, "cached attention: nonempty queries require positive head width");
+    attention_compute(q, key_cache, value_cache, output, q_column, head_width,
+                      kv_offset, kv_offset, output_column, head_width,
                       query_offset, scores, weighted);
 }
 
