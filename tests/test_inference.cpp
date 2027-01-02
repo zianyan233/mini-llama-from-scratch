@@ -490,27 +490,101 @@ void verify_attention_offset() {
     near(legacy(0,0), (1e20+10.0)/5.0,"legacy single decode sees full key prefix");
     rejects([&]{attention(q,k,v,out,4);},"query offset beyond available causal keys");
 }
+void verify_classifier_rows() {
+    // Classifier-only public forward models isolate tied/untied row-dot
+    // arithmetic. Zero layers are supported by the in-memory API, not by the
+    // legacy checkpoint loader. Exercise every group/tail size and several
+    // even dimensions, with an independent double-precision reference.
+    for (std::size_t dim : {2u,6u,48u,128u,288u})
+        for (std::size_t vocab : {3u,4u,5u,6u,7u,8u,9u,257u,2049u})
+            for (bool untied : {false,true}) {
+                LLaMAModel m;
+                m.config={static_cast<int>(dim),1,0,1,1,static_cast<int>(vocab),2};
+                m.token_embedding_table=filled(vocab,dim,41,0.6f);
+                m.final_norm_w=Tensor(1,dim);
+                for (std::size_t j=0;j<dim;++j)
+                    m.final_norm_w(0,j)=0.8f+0.05f*static_cast<float>(j%7);
+                if (untied) m.classifier=filled(vocab,dim,53,0.4f);
+                const Tensor& classifier=untied?m.classifier:m.token_embedding_table;
+                Tensor logits(1,vocab);
+                for (std::size_t id : {std::size_t{0},vocab-1}) {
+                    forward(m,static_cast<int>(id),0,logits);
+                    const auto n=norm(row(m.token_embedding_table,id),m.final_norm_w);
+                    for (std::size_t i=0;i<vocab;++i) {
+                        double want=0.0;
+                        for (std::size_t j=0;j<dim;++j)
+                            want+=n[j]*static_cast<double>(classifier(i,j));
+                        near(logits(0,i),want,"classifier group/tail scalar reference");
+                    }
+                }
+            }
+
+    // With normalized elements rounded to exactly 1, changing the increasing
+    // column reduction order would alter these cancellation-sensitive logits.
+    // The first eight vocabulary rows exercise the grouped path; row 8 is
+    // the scalar tail. Exact products also avoid relying on FMA choices.
+    LLaMAModel c; c.config={6,1,0,1,1,9,1};
+    c.token_embedding_table=Tensor(9,6);
+    std::fill(c.token_embedding_table.data.begin(),c.token_embedding_table.data.end(),1.f);
+    c.final_norm_w=Tensor(1,6);
+    const float compensation=static_cast<float>(std::sqrt(1.0+static_cast<double>(1e-5f)));
+    std::fill(c.final_norm_w.data.begin(),c.final_norm_w.data.end(),compensation);
+    c.classifier=Tensor(9,6);
+    for (std::size_t i=0;i<9;++i) {
+        const float small=static_cast<float>(i+1);
+        const float large=(i%2==0?1.f:-1.f)*1e20f;
+        c.classifier(i,0)=large;
+        c.classifier(i,1)=small;
+        c.classifier(i,2)=-large;
+        c.classifier(i,3)=2.f*small;
+        c.classifier(i,4)=-3.f*small;
+        c.classifier(i,5)=4.f*small;
+    }
+    Tensor logits(1,9);
+    forward(c,0,0,logits);
+    for (std::size_t i=0;i<9;++i)
+        require(logits(0,i)==3.f*static_cast<float>(i+1),"classifier reduction order");
+}
 void verify_logit_transaction() {
-    LLaMAModel m; m.config={2,1,1,1,1,3,2};
+    constexpr std::size_t vocab=9;
+    LLaMAModel m; m.config={2,1,1,1,1,static_cast<int>(vocab),2};
     TransformerBlockWeights w;
     w.attn_norm_w=Tensor(1,2,{1.f,1.f}); w.ffn_norm_w=Tensor(1,2,{1.f,1.f});
     w.w_q=Tensor(2,2);w.w_k=Tensor(2,2);w.w_v=Tensor(2,2);w.w_o=Tensor(2,2);
     w.w_gate=Tensor(2,1);w.w_up=Tensor(2,1);w.w_down=Tensor(1,2);
     m.layers.push_back(w);m.caches.emplace_back(2,2);
-    m.token_embedding_table=Tensor(3,2,{1.f,1.f,1.f,1.f,1.f,1.f});
-    m.final_norm_w=Tensor(1,2,{1.f,1.f});m.classifier=Tensor(3,2);
-    Tensor logits(1,3);forward(m,1,0,logits);
-    auto beforeLogits=logits.data;auto k0=row(m.caches[0].key_cache,0);auto v0=row(m.caches[0].value_cache,0);
-    m.classifier(2,0)=std::numeric_limits<float>::max();
-    m.classifier(2,1)=std::numeric_limits<float>::max();
+    m.token_embedding_table=Tensor(vocab,2);
+    std::fill(m.token_embedding_table.data.begin(),m.token_embedding_table.data.end(),1.f);
+    m.final_norm_w=Tensor(1,2,{1.f,1.f});m.classifier=Tensor(vocab,2);
+    Tensor logits(1,vocab);
+    // Finite weights whose intermediate score overflows, in each group and
+    // in the scalar tail. Earlier scores must not publish on any such failure.
+    for (std::size_t bad_row : {1u,6u,8u}) {
+        forward(m,1,0,logits);
+        const auto beforeLogits=logits.data;
+        const auto k0=row(m.caches[0].key_cache,0),v0=row(m.caches[0].value_cache,0);
+        m.classifier(bad_row,0)=std::numeric_limits<float>::max();
+        m.classifier(bad_row,1)=std::numeric_limits<float>::max();
+        bool domain=false;
+        try{forward(m,1,1,logits);}catch(const std::domain_error&){domain=true;}
+        require(domain,"finite classifier input whose score overflows must fail closed");
+        require(logits.data==beforeLogits&&m.caches[0].valid_tokens==1,
+                "nonfinite logits must not partially publish or advance");
+        require(row(m.caches[0].key_cache,0)==k0&&row(m.caches[0].value_cache,0)==v0,
+                "failed score retains prior prefix");
+        m.classifier(bad_row,0)=0;m.classifier(bad_row,1)=0;
+        forward(m,1,1,logits);
+        require(m.caches[0].valid_tokens==2,"retry succeeds after score overflow");
+    }
+    const auto beforeLogits=logits.data;
+    m.classifier(6,0)=std::numeric_limits<float>::quiet_NaN();
     bool domain=false;
-    try{forward(m,1,1,logits);}catch(const std::domain_error&){domain=true;}
-    require(domain,"finite classifier input whose score overflows must fail closed");
-    require(logits.data==beforeLogits&&m.caches[0].valid_tokens==1,"nonfinite logits must not partially publish or advance");
-    require(row(m.caches[0].key_cache,0)==k0&&row(m.caches[0].value_cache,0)==v0,"failed score retains prior prefix");
-    m.classifier(2,0)=0;m.classifier(2,1)=0;
-    forward(m,1,1,logits);
-    require(m.caches[0].valid_tokens==2,"retry succeeds after score overflow");
+    try{forward(m,1,0,logits);}catch(const std::domain_error&){domain=true;}
+    require(domain && logits.data==beforeLogits && m.caches[0].valid_tokens==0,
+            "nonfinite classifier on restart must reject and invalidate old prefix");
+    m.classifier(6,0)=0;
+    forward(m,1,0,logits);
+    require(m.caches[0].valid_tokens==1,"restart after classifier rejection");
 }
 void verify_invalid_and_restart(const Tensor& inp, const TransformerBlockWeights& w) {
     KVCache cache(S,2*HD);
@@ -637,6 +711,7 @@ int main() {
         verify_strided_query_output_slices();
         for (std::size_t kv_heads : {NH, std::size_t{2}, std::size_t{1}})
             verify_poisoned_cache_suffix(kv_heads);
+        verify_classifier_rows();
         verify_logit_transaction();
         auto w=weights(2);verify_group_equivalence(inp,w);
         verify_invalid_and_restart(inp,w);

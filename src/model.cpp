@@ -247,10 +247,36 @@ void forward(LLaMAModel& model, int token_id, size_t pos, Tensor& logits) {
         // extreme checkpoint may still overflow float arithmetic.
         std::vector<float> checked_logits;
         checked_logits.reserve(vocab);
-        for (size_t i = 0; i < vocab; ++i) {
+        const float* input = normalized.data.data();
+        size_t i = 0;
+        // Four independent row accumulators expose instruction-level
+        // parallelism without changing the increasing-column reduction order
+        // within any score. The classifier's row-major layout is unchanged.
+        for (; vocab - i >= 4; i += 4) {
+            const float* row0 = classifier.data.data() + i * dim;
+            const float* row1 = row0 + dim;
+            const float* row2 = row1 + dim;
+            const float* row3 = row2 + dim;
+            float score0 = 0.0f, score1 = 0.0f, score2 = 0.0f, score3 = 0.0f;
+            for (size_t j = 0; j < dim; ++j) {
+                const float value = input[j];
+                score0 += value * row0[j];
+                score1 += value * row1[j];
+                score2 += value * row2[j];
+                score3 += value * row3[j];
+            }
+            for (float score : {score0, score1, score2, score3}) {
+                if (!std::isfinite(score)) {
+                    throw std::domain_error("Nonfinite classifier logit");
+                }
+                checked_logits.push_back(score);
+            }
+        }
+        for (; i < vocab; ++i) {
+            const float* row = classifier.data.data() + i * dim;
             float score = 0.0f;
             for (size_t j = 0; j < dim; ++j) {
-                score += normalized(0, j) * classifier(i, j);
+                score += input[j] * row[j];
             }
             if (!std::isfinite(score)) {
                 throw std::domain_error("Nonfinite classifier logit");
